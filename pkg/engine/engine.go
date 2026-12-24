@@ -14,6 +14,7 @@ import (
 
 	"github.com/nichsedge/idx-bei/pkg/models"
 	"github.com/parquet-go/parquet-go"
+	talib "ta-lib.github.io/go"
 )
 
 var (
@@ -398,6 +399,9 @@ func GetStockData(dataDir, ticker string, limit int) ([]models.StockRecord, *mod
 	return records, latest, nil
 }
 
+// ta keeps TA-Lib's default settings, so every goroutine can share it.
+var ta = talib.NewCore()
+
 // ComputeTechnicalIndicators mutates records in-place with RSI, EMA, Bollinger Bands, and ATR.
 func ComputeTechnicalIndicators(records []models.StockRecord) {
 	n := len(records)
@@ -405,181 +409,49 @@ func ComputeTechnicalIndicators(records []models.StockRecord) {
 		return
 	}
 
-	// Pre-allocate a contiguous arena for all calculated float64 values (8 indicator slots per record).
-	// This collapses thousands of individual pointer escapes into a single contiguous slice allocation.
+	prices := make([]float64, n*3)
+	high, low, closes := prices[:n], prices[n:2*n], prices[2*n:]
+	for i := range records {
+		high[i], low[i], closes[i] = records[i].High, records[i].Low, records[i].Close
+	}
+
+	// One contiguous arena holds the 8 indicator series the records point into.
 	arena := make([]float64, n*8)
+	series := func(slot int) []float64 { return arena[slot*n : (slot+1)*n] }
 
-	// 1. EMA 20, 50, 200
-	computeEMA(records, 20, arena, 0)
-	computeEMA(records, 50, arena, 1)
-	computeEMA(records, 200, arena, 2)
-
-	// 2. Bollinger Bands (20 periods, 2.0 std dev)
-	computeBollinger(records, 20, 2.0, arena)
-
-	// 3. RSI 14 (zero slice allocations)
-	computeRSI(records, 14, arena)
-
-	// 4. ATR 14 (zero slice allocations)
-	computeATR(records, 14, arena)
-}
-
-func computeEMA(records []models.StockRecord, period int, arena []float64, offset int) {
-	n := len(records)
-	if n < period {
-		return
-	}
-	k := 2.0 / float64(period+1)
-	sum := 0.0
-	for i := 0; i < period; i++ {
-		sum += records[i].Close
-	}
-	ema := sum / float64(period)
-	idx := (period - 1)*8 + offset
-	arena[idx] = math.Round(ema*100) / 100
-	setIndicatorPtr(&records[period-1], offset, &arena[idx])
-
-	for i := period; i < n; i++ {
-		ema = (records[i].Close * k) + (ema * (1.0 - k))
-		idx := i*8 + offset
-		arena[idx] = math.Round(ema*100) / 100
-		setIndicatorPtr(&records[i], offset, &arena[idx])
-	}
-}
-
-func setIndicatorPtr(r *models.StockRecord, offset int, p *float64) {
-	switch offset {
-	case 0:
-		r.EMA20 = p
-	case 1:
-		r.EMA50 = p
-	case 2:
-		r.EMA200 = p
-	}
-}
-
-func computeBollinger(records []models.StockRecord, period int, numStd float64, arena []float64) {
-	n := len(records)
-	if n < period {
-		return
-	}
-	sum := 0.0
-	for i := 0; i < period; i++ {
-		sum += records[i].Close
-	}
-
-	for i := period - 1; i < n; i++ {
-		if i >= period {
-			sum += records[i].Close - records[i-period].Close
-		}
-		mean := sum / float64(period)
-
-		variance := 0.0
-		for j := i - period + 1; j <= i; j++ {
-			diff := records[j].Close - mean
-			variance += diff * diff
-		}
-		stdDev := math.Sqrt(variance / float64(period))
-
-		uIdx := i*8 + 3
-		mIdx := i*8 + 4
-		lIdx := i*8 + 5
-
-		arena[uIdx] = math.Round((mean+numStd*stdDev)*100) / 100
-		arena[mIdx] = math.Round(mean*100) / 100
-		arena[lIdx] = math.Round((mean-numStd*stdDev)*100) / 100
-
-		records[i].BBUpper = &arena[uIdx]
-		records[i].BBMid = &arena[mIdx]
-		records[i].BBLower = &arena[lIdx]
-	}
-}
-
-func computeRSI(records []models.StockRecord, period int, arena []float64) {
-	n := len(records)
-	if n <= period {
-		return
-	}
-
-	avgGain := 0.0
-	avgLoss := 0.0
-	for i := 1; i <= period; i++ {
-		change := records[i].Close - records[i-1].Close
-		if change > 0 {
-			avgGain += change
-		} else {
-			avgLoss -= change
+	// fill rounds a series to 2 decimals and points each record's field at its value.
+	// Records before the first value keep a nil field.
+	fill := func(r talib.OutRange, values []float64, field func(*models.StockRecord) **float64) {
+		for i := range r.NBElement {
+			values[i] = math.Round(values[i]*100) / 100
+			*field(&records[r.BegIdx+i]) = &values[i]
 		}
 	}
-	avgGain /= float64(period)
-	avgLoss /= float64(period)
 
-	var rsi float64
-	if avgLoss == 0 {
-		rsi = 100.0
-	} else {
-		rs := avgGain / avgLoss
-		rsi = 100.0 - (100.0 / (1.0 + rs))
-	}
-	idx := period*8 + 6
-	arena[idx] = math.Round(rsi*100) / 100
-	records[period].RSI14 = &arena[idx]
+	// TA-Lib refuses only an invalid period, range or slice, which cannot happen here, so the errors are ignored.
+	out := series(0)
+	r, _ := ta.EMA(0, n-1, closes, 20, out)
+	fill(r, out, func(rec *models.StockRecord) **float64 { return &rec.EMA20 })
 
-	for i := period + 1; i < n; i++ {
-		change := records[i].Close - records[i-1].Close
-		var gain, loss float64
-		if change > 0 {
-			gain = change
-		} else {
-			loss = -change
-		}
-		avgGain = (avgGain*float64(period-1) + gain) / float64(period)
-		avgLoss = (avgLoss*float64(period-1) + loss) / float64(period)
+	out = series(1)
+	r, _ = ta.EMA(0, n-1, closes, 50, out)
+	fill(r, out, func(rec *models.StockRecord) **float64 { return &rec.EMA50 })
 
-		if avgLoss == 0 {
-			rsi = 100.0
-		} else {
-			rs := avgGain / avgLoss
-			rsi = 100.0 - (100.0 / (1.0 + rs))
-		}
-		idx := i*8 + 6
-		arena[idx] = math.Round(rsi*100) / 100
-		records[i].RSI14 = &arena[idx]
-	}
-}
+	out = series(2)
+	r, _ = ta.EMA(0, n-1, closes, 200, out)
+	fill(r, out, func(rec *models.StockRecord) **float64 { return &rec.EMA200 })
 
-func computeATR(records []models.StockRecord, period int, arena []float64) {
-	n := len(records)
-	if n <= period {
-		return
-	}
-	atr := 0.0
-	for i := 1; i <= period; i++ {
-		h := records[i].High
-		l := records[i].Low
-		prevC := records[i-1].Close
-		hl := h - l
-		hc := math.Abs(h - prevC)
-		lc := math.Abs(l - prevC)
-		atr += math.Max(hl, math.Max(hc, lc))
-	}
-	atr /= float64(period)
-	idx := period*8 + 7
-	arena[idx] = math.Round(atr*100) / 100
-	records[period].ATR14 = &arena[idx]
+	upper, mid, lower := series(3), series(4), series(5)
+	r, _ = ta.BBANDS(0, n-1, closes, 20, 2, 2, talib.MATypeSMA, upper, mid, lower)
+	fill(r, upper, func(rec *models.StockRecord) **float64 { return &rec.BBUpper })
+	fill(r, mid, func(rec *models.StockRecord) **float64 { return &rec.BBMid })
+	fill(r, lower, func(rec *models.StockRecord) **float64 { return &rec.BBLower })
 
-	for i := period + 1; i < n; i++ {
-		h := records[i].High
-		l := records[i].Low
-		prevC := records[i-1].Close
-		hl := h - l
-		hc := math.Abs(h - prevC)
-		lc := math.Abs(l - prevC)
-		tr := math.Max(hl, math.Max(hc, lc))
+	out = series(6)
+	r, _ = ta.RSI(0, n-1, closes, 14, out)
+	fill(r, out, func(rec *models.StockRecord) **float64 { return &rec.RSI14 })
 
-		atr = (atr*float64(period-1) + tr) / float64(period)
-		idx := i*8 + 7
-		arena[idx] = math.Round(atr*100) / 100
-		records[i].ATR14 = &arena[idx]
-	}
+	out = series(7)
+	r, _ = ta.ATR(0, n-1, high, low, closes, 14, out)
+	fill(r, out, func(rec *models.StockRecord) **float64 { return &rec.ATR14 })
 }

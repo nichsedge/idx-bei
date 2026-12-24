@@ -355,7 +355,7 @@ make build-arm64
 | HTTP Client | Pure Go uTLS (`tls-client`) & Python `curl_cffi` |
 | Query & Storage | Parquet (`parquet-go` & `pyarrow`), DuckDB, JSON |
 | Databases | Neo4j (graph), PostgreSQL (relational) |
-| Quantitative Engine | Pure Go technical indicator calculations, Python `numpy`/`pandas` |
+| Quantitative Engine | Pure Go technical indicator calculations (`ta-lib`), Python `numpy`/`pandas` |
 | AI Assistant Protocol | Model Context Protocol (MCP stdio) |
 | Infrastructure | Docker Compose |
 
