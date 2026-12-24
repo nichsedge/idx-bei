@@ -7,6 +7,7 @@ require (
 	github.com/bogdanfinn/tls-client v1.16.0
 	github.com/coder/websocket v1.8.15
 	github.com/parquet-go/parquet-go v0.25.0
+	ta-lib.github.io/go v0.8.4
 )
 
 require (
